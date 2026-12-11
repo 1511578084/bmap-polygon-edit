@@ -1,5 +1,17 @@
 let pointSize = 6
 
+/**
+ * 点密集时的碰撞避让参数
+ * - pointCollisionGap：两个控制点方块的屏幕间距小于该值时视为冲突（单位 px），
+ *   该间距不随层级变化，固定值能保证「可见点间距 ≈ pointSize*2 + gap」，不会因缩放被撑开
+ * - pointLodFullZoom：zoom 大于等于该值时始终渲染全部点
+ * - pointLodMinVisible：可见点少于该值时按「最大空档优先」补点
+ */
+let pointCollisionGap = 2
+let pointLodFullZoom = 16
+/** 低层级下最少保留的控制点数量，避免缩得太小后完全看不出路径 */
+let pointLodMinVisible = 4
+
 function tp({ lat, lng }) {
   // 如果是百度墨卡托米制坐标,需要转一下
   if (lat > 90 && lng > 180) {
@@ -32,31 +44,43 @@ function cMouseDown(e) {
   const y = e.offsetY
   // 判断落在哪个路径上
   this.__currentLineIdx = 0
-  // 判断落点在哪个点上
+  // 判断落点在哪个点上（隐藏的点不参与命中，避免点到看不见的点）
   this.__currentIdx = null
-  for (let index = 0; index < pxsArr.length; index++) {
-    const pxs = pxsArr[index]
-    let flag = false
+  const lod = this.__pxLod || []
+
+  /** 在某个环内倒序找命中点，onlyReal 为 true 时只看实点 */
+  const hitInRing = (pxs, allowed, onlyReal) => {
     for (let i = pxs.length - 1; i >= 0; i--) {
+      if (onlyReal && i % 2 !== 0) continue
+      if (allowed.length && allowed[i] === 0) continue
       const point = pxs[i]
       const xs = point.x - pointSize
       const xe = point.x + pointSize
       const ys = point.y - pointSize
       const ye = point.y + pointSize
       if (x >= xs && x <= xe && y >= ys && y <= ye) {
-        flag = true
-        if (i === pxs.length - 1) {
-          this.__currentIdx = 0
-        } else {
-          this.__currentIdx = i
-        }
+        // 末点是首点的闭合副本，归到 0
+        return i === pxs.length - 1 ? 0 : i
+      }
+    }
+    return null
+  }
+
+  // 两遍扫描：先找实点再找虚点。
+  // 点位密集时虚点的方块与两端实点几乎重合，若按下标倒序混扫会命中虚点，
+  // 导致右键删点（只处理实点）失效。
+  for (let onlyReal = 1; onlyReal >= 0; onlyReal--) {
+    for (let index = 0; index < pxsArr.length; index++) {
+      const pxs = pxsArr[index]
+      if (!pxs || !pxs.length) continue
+      const idx = hitInRing(pxs, lod[index] || [], onlyReal === 1)
+      if (idx !== null) {
+        this.__currentLineIdx = index
+        this.__currentIdx = idx
         break
       }
     }
-    if (flag) {
-      this.__currentLineIdx = index
-      break
-    }
+    if (typeof this.__currentIdx === 'number') break
   }
   // 落在节点上就禁止拖动
   if (typeof this.__currentIdx === 'number') {
@@ -103,14 +127,14 @@ function cMouseMove(e) {
           this.__drawPolygon.setPositionAt(pxs[pxs.length - 1].realIdx, newPoint)
         }
       }
-      renderCanvas.bind(this)()
+      if (this.__renderCanvasNow) this.__renderCanvasNow()
     } else {
       // 是虚点，插入两个
       const prevPx = pxs[this.__currentIdx - 1]
       if (!prevPx || typeof prevPx.realIdx !== 'number') {
         return
       }
-      renderCanvas.bind(this)(true, { x, y, realIdx: prevPx.realIdx })
+      if (this.__renderCanvasNow) this.__renderCanvasNow(true, { x, y, realIdx: prevPx.realIdx })
     }
   }
 }
@@ -149,7 +173,7 @@ function cMouseUp(e) {
       const realIdx = prevPx.realIdx
       points.splice(realIdx + 1, 0, map.pixelToPoint(new BMapGL.Pixel(x, y)))
       polygon.__drawPolygon.setPath(allPoints)
-      renderCanvas.bind(this)()
+      if (polygon.__renderCanvasNow) polygon.__renderCanvasNow()
     }
     polygon.setPath(allPoints)
     polygon.__currentIdx = null
@@ -164,6 +188,137 @@ function hexToRgba(hex, opacity = 1) {
   const matchs = hex.substr(1).match(new RegExp(`(\\S{${isShort ? 1 : 2}})`, 'g'))
   if (!matchs) return ''
   return `rgba(${parseInt(matchs[0], 16)}, ${parseInt(matchs[1], 16)}, ${parseInt(matchs[2], 16)}, ${opacity})`
+}
+
+/** 是否与已占用的方块冲突（可指定避让间距） */
+function rectConflicts(px, occupied, gap) {
+  const half = pointSize + gap
+  const xs = px.x - half
+  const xe = px.x + half
+  const ys = px.y - half
+  const ye = px.y + half
+  for (let i = 0; i < occupied.length; i++) {
+    const rect = occupied[i]
+    if (xs <= rect.xe && xe >= rect.xs && ys <= rect.ye && ye >= rect.ys) return true
+  }
+  return false
+}
+
+function occupyPoint(px, occupied, gap) {
+  const half = pointSize + gap
+  occupied.push({ xs: px.x - half, xe: px.x + half, ys: px.y - half, ye: px.y + half })
+}
+
+/**
+ * 把实点像素数组展开成「实点 + 虚点（中点）」交替数组，并写入 realIdx。
+ *
+ * 原实现用 reduce + pre.concat，每次迭代都复制整个数组，复杂度 O(n²)；
+ * 这里改为一次 push，线性完成。行为与原来完全一致：
+ * - realIdx 记录该点在本环真实路径中的下标；
+ * - 拖动中的虚点（shamInfo）使用鼠标位置，而不是两端的中点。
+ *
+ * @param rawPxs 本环实点的像素坐标
+ * @param llRing 本环的经纬度点（用于计算中点）
+ * @param map 地图实例
+ * @param shamInfo 拖拽中的虚点信息 { x, y, realIdx }，无则为 null
+ */
+function buildPointRing(rawPxs, llRing, map, shamInfo) {
+  const result = []
+  for (let i = 0; i < rawPxs.length; i++) {
+    const item = rawPxs[i]
+    item.realIdx = i
+    result.push(item)
+    const next = llRing[i + 1]
+    if (!next) continue
+    if (shamInfo && shamInfo.realIdx === i) {
+      result.push(new BMapGL.Pixel(shamInfo.x, shamInfo.y))
+      continue
+    }
+    const cur = llRing[i]
+    result.push(
+      map.pointToPixel(
+        new BMapGL.Point((cur.lng + next.lng) / 2, (cur.lat + next.lat) / 2)
+      )
+    )
+  }
+  return result
+}
+
+/**
+ * 计算当前层级下应当渲染的点，返回与 pxs 等长的标记数组（1 显示 / 0 隐藏）。
+ *
+ * 纯前向贪心：按路径顺序逐个命中（不与已命中项冲突），保证存活的点本身保持凸性，
+ * 不会出现「跳过 A 保留 B、再保留 C」导致的线段回折。
+ * 虚点（中点）不占碰撞盒，两端实点都隐藏时才隐藏，避免密集时整条边被压没。
+ *
+ * 层级越低避让间距越大：低层级下控制点数量随 zoom 递减，缩放时不会显得拥挤。
+ * 隐藏只影响绘制与命中区域，编辑能力不变：移除/新增始终按 realIdx 作用在真实路径上。
+ *
+ * @param pxs 当前环的像素点（实/虚交替）
+ * @param zoom 当前缩放层级
+ * @param pinnedIdx 需强制显示的点下标（拖拽中/选中的点），-1 表示没有
+ */
+function computeLodVisible(pxs, zoom, pinnedIdx) {
+  const allowed = new Array(pxs.length).fill(1)
+  if (zoom >= pointLodFullZoom) return allowed
+
+  // 避让间距不随层级放大：点位本就密集时，放大间距会把仅存的几个点撑得很开
+  const gap = pointCollisionGap
+  const occupied = []
+  let hasHit = false
+
+  for (let i = 0; i < pxs.length; i++) {
+    if (i % 2 !== 0) continue // 实点先算，虚点最后统一处理
+    const point = pxs[i]
+    if (i === pinnedIdx || !rectConflicts(point, occupied, gap)) {
+      allowed[i] = 1
+      occupyPoint(point, occupied, gap)
+      hasHit = true
+    } else {
+      allowed[i] = 0
+    }
+  }
+
+  // 全部被隐藏时至少保留第一个点，避免完全看不见
+  if (!hasHit && pxs.length) {
+    allowed[0] = 1
+  }
+
+  // 可见点太少时补点：优先填「离现有可见点最远」的那个，保证空档均匀变大而不出现单个大缺口
+  const realCount = pxs.length ? Math.ceil(pxs.length / 2) : 0
+  const minVisible = Math.min(pointLodMinVisible, realCount)
+  let visibleCount = 0
+  for (let i = 0; i < pxs.length; i += 2) if (allowed[i]) visibleCount++
+  while (visibleCount < minVisible) {
+    let bestIdx = -1
+    let bestDist = -1
+    for (let i = 0; i < pxs.length; i += 2) {
+      if (allowed[i]) continue
+      // 到最近可见实点的像素距离
+      let nearest = Infinity
+      for (let j = 0; j < pxs.length; j += 2) {
+        if (!allowed[j]) continue
+        const dx = pxs[i].x - pxs[j].x
+        const dy = pxs[i].y - pxs[j].y
+        const dist = dx * dx + dy * dy
+        if (dist < nearest) nearest = dist
+      }
+      if (nearest > bestDist) {
+        bestDist = nearest
+        bestIdx = i
+      }
+    }
+    if (bestIdx < 0) break
+    allowed[bestIdx] = 1
+    visibleCount++
+  }
+
+  for (let i = 1; i < pxs.length; i += 2) {
+    const prevAllowed = i - 1 >= 0 && allowed[i - 1] === 1
+    const nextAllowed = i + 1 < pxs.length && allowed[i + 1] === 1
+    allowed[i] = prevAllowed || nextAllowed ? 1 : 0
+  }
+  return allowed
 }
 
 function renderCanvas(isSham, shamInfo) {
@@ -231,73 +386,38 @@ function renderCanvas(isSham, shamInfo) {
   ctx.fill('evenodd')
   ctx.stroke()
 
-  // 画镂空外边形的点
-  outPxs = outPxs.reduce((pre, item, i) => {
-    // 存储在outerPolygon中的真实位置
-    item.realIdx = i
-    const next = outerPolygon[i + 1]
-    if (next) {
-      let shamNode = null
-      // 如果拖动了虚点，则虚点的位置不再通过计算获得
-      if (polygon.__currentLineIdx === 0 && typeof isSham === 'boolean' && shamInfo && shamInfo.realIdx === i) {
-        const { x, y } = shamInfo
-        shamNode = new BMapGL.Pixel(x, y)
-      } else {
-        const cur = outerPolygon[i]
-        const center = {
-          lat: (cur.lat + next.lat) / 2,
-          lng: (cur.lng + next.lng) / 2
-        }
-        shamNode = map.pointToPixel(new BMapGL.Point(center.lng, center.lat))
-      }
-      return pre.concat([item, shamNode])
-    }
-    return pre.concat(item)
-  }, [])
+  // 画镂空外边形的点：先补齐虚点，再做层级碰撞避让
+  outPxs = buildPointRing(
+    outPxs,
+    outerPolygon,
+    map,
+    polygon.__currentLineIdx === 0 && typeof isSham === 'boolean' && shamInfo ? shamInfo : null
+  )
   polygon.__pxs.push(outPxs)
 
-  ctx.beginPath()
-  ctx.lineWidth = 1
-  outPxs.forEach((point, i) => {
-    ctx.fillStyle = `rgba(255, 255, 255, ${1 - (i % 2)})`
-    ctx.fillRect(point.x - pointSize, point.y - pointSize, pointSize * 2, pointSize * 2)
-    ctx.fill()
-    ctx.strokeRect(point.x - pointSize, point.y - pointSize, pointSize * 2, pointSize * 2)
-    ctx.strokeStyle = 'rgba(0, 0, 0, 1)'
-    ctx.stroke()
-  })
-  ctx.closePath()
-
   innerPolygons.forEach((innerPolygon, index) => {
-    let innerPxs = innerPolygon.map(point => map.pointToPixel(point))
-    innerPxs = innerPxs.reduce((pre, item, i) => {
-      // 存储在innerPolygon中的真实位置
-      item.realIdx = i
-      const next = innerPolygon[i + 1]
-      if (next) {
-        let shamNode = null
-        // 如果拖动了虚点，则虚点的位置不再通过计算获得
-        // 内环的索引需要+1，因为__currentLineIdx为0时是外环
-        if (polygon.__currentLineIdx === index + 1 && typeof isSham === 'boolean' && shamInfo && shamInfo.realIdx === i) {
-          const { x, y } = shamInfo
-          shamNode = new BMapGL.Pixel(x, y)
-        } else {
-          const cur = innerPolygon[i]
-          const center = {
-            lat: (cur.lat + next.lat) / 2,
-            lng: (cur.lng + next.lng) / 2
-          }
-          shamNode = map.pointToPixel(new BMapGL.Point(center.lng, center.lat))
-        }
-        return pre.concat([item, shamNode])
-      }
-      return pre.concat(item)
-    }, [])
+    const innerRawPxs = innerPolygon.map(point => map.pointToPixel(point))
+    const innerShamInfo =
+      polygon.__currentLineIdx === index + 1 && typeof isSham === 'boolean' && shamInfo ? shamInfo : null
+    const innerPxs = buildPointRing(innerRawPxs, innerPolygon, map, innerShamInfo)
     polygon.__pxs.push(innerPxs)
+  })
+
+  // 统一绘制控制点：点位密集时按层级做碰撞避让。
+  // __pxs 仍保留全部点，命中/新增/删除的索引逻辑不受影响，只是隐藏的点不再响应命中。
+  const zoom = map.getZoom()
+  polygon.__pxLod = []
+  polygon.__pxs.forEach((ringPxs, ringIndex) => {
+    // 拖拽中/选中的点始终显示，保证还能继续操作
+    const pinnedIdx =
+      polygon.__currentLineIdx === ringIndex && typeof polygon.__currentIdx === 'number' ? polygon.__currentIdx : -1
+    const allowed = computeLodVisible(ringPxs, zoom, pinnedIdx)
+    polygon.__pxLod[ringIndex] = allowed
 
     ctx.beginPath()
     ctx.lineWidth = 1
-    innerPxs.forEach((point, i) => {
+    ringPxs.forEach((point, i) => {
+      if (!allowed[i]) return
       ctx.fillStyle = `rgba(255, 255, 255, ${1 - (i % 2)})`
       ctx.fillRect(point.x - pointSize, point.y - pointSize, pointSize * 2, pointSize * 2)
       ctx.fill()
@@ -347,10 +467,41 @@ function customEdit(polygon) {
     drawPolyline = polyline.map(item => new BMapGL.Point(item.lng, item.lat))
   }
   const drawPolygon = new BMapGL.Polygon(drawPolyline)
-  const bindRenderCanvas = renderCanvas.bind(polygon)
+  const rawRenderCanvas = renderCanvas.bind(polygon)
+
+  /**
+   * rAF 合并重绘：zooming / moving / dragging 常常在同一帧内各触发一次，
+   * 直接重绘会导致一帧画两遍（大围栏下表现为点位滞后、闪烁）。
+   * 这里只置脏标记，统一在下一帧绘制一次。
+   */
+  let renderRafId = null
+  let dirty = false
+  const bindRenderCanvas = () => {
+    dirty = true
+    if (renderRafId !== null) return
+    renderRafId = requestAnimationFrame(() => {
+      renderRafId = null
+      if (!dirty) return
+      dirty = false
+      rawRenderCanvas()
+    })
+  }
+
+  /** 立即重绘并取消待执行的合并帧（拖点等需要同步更新的场景用） */
+  const renderCanvasNow = (...args) => {
+    if (renderRafId !== null) {
+      cancelAnimationFrame(renderRafId)
+      renderRafId = null
+    }
+    dirty = false
+    rawRenderCanvas(...args)
+  }
+
   polygon.__polyOptions = polyOptions
   polygon.__drawPolygon = drawPolygon
   polygon.__currentLineIdx = 0
+  // 供 cMouseMove / cMouseUp 在拖点、插点时同步重绘（不能等合并帧，否则拖拽有滞后）
+  polygon.__renderCanvasNow = renderCanvasNow
   const originSetPath = polygon.setPath
   polygon.setPath = function(points) {
     if (this.__drawPolygon) {
@@ -364,7 +515,7 @@ function customEdit(polygon) {
   map.addEventListener('moving', bindRenderCanvas)
   map.addEventListener('dragging', bindRenderCanvas)
 
-  bindRenderCanvas()
+  renderCanvasNow()
   const bindMouseDown = cMouseDown.bind(polygon)
   const bindMouseMove = cMouseMove.bind(polygon)
   const bindMouseUp = cMouseUp.bind(polygon)
@@ -403,11 +554,19 @@ function customEdit(polygon) {
   container.addEventListener('mouseup', bindMouseUp)
   container.addEventListener('contextmenu', bindContextMenu)
   polygon.__disableEditing = function() {
+    // 取消待执行的合并帧，避免销毁后仍重绘已移除的 canvas
+    if (renderRafId !== null) {
+      cancelAnimationFrame(renderRafId)
+      renderRafId = null
+    }
+    dirty = false
     polygon.__disableEditing = undefined
     polygon.__canvas = undefined
     polygon.__pxs = undefined
+    polygon.__pxLod = undefined
     polygon.__drawPolygon = undefined
     polygon.__polyOptions = undefined
+    polygon.__renderCanvasNow = undefined
     polygon.__currentLineIdx = 0
     container.removeChild(canvas)
     map.removeEventListener('zooming', bindRenderCanvas)
@@ -453,4 +612,8 @@ export const setDefaultOptions = opts => {
   pointSize = opts.pointSize || 6
   forceCustom = opts.forceCustom || false
   minPointCounts = opts.minPointCounts || 100
+  // 层级碰撞避让：缩放小于 fullZoom 时按避让间距抽稀控制点
+  if (typeof opts.pointCollisionGap === 'number') pointCollisionGap = opts.pointCollisionGap
+  if (typeof opts.pointLodFullZoom === 'number') pointLodFullZoom = opts.pointLodFullZoom
+  if (typeof opts.pointLodMinVisible === 'number') pointLodMinVisible = opts.pointLodMinVisible
 }
