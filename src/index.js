@@ -127,7 +127,10 @@ function cMouseMove(e) {
           this.__drawPolygon.setPositionAt(pxs[pxs.length - 1].realIdx, newPoint)
         }
       }
-      if (this.__renderCanvasNow) this.__renderCanvasNow()
+      if (this.__renderCanvasNow) {
+        // 路径已变：setPositionAt 的包装已负责失效缓存，这里只需重绘
+        this.__renderCanvasNow()
+      }
     } else {
       // 是虚点，插入两个
       const prevPx = pxs[this.__currentIdx - 1]
@@ -172,6 +175,7 @@ function cMouseUp(e) {
       }
       const realIdx = prevPx.realIdx
       points.splice(realIdx + 1, 0, map.pixelToPoint(new BMapGL.Pixel(x, y)))
+      // 缓存失效由 __drawPolygon.setPath 的包装负责
       polygon.__drawPolygon.setPath(allPoints)
       if (polygon.__renderCanvasNow) polygon.__renderCanvasNow()
     }
@@ -222,24 +226,19 @@ function occupyPoint(px, occupied, gap) {
  * @param map 地图实例
  * @param shamInfo 拖拽中的虚点信息 { x, y, realIdx }，无则为 null
  */
-function buildPointRing(rawPxs, llRing, map, shamInfo) {
+function buildPointRing(rawPxs, midPxs, shamInfo) {
   const result = []
   for (let i = 0; i < rawPxs.length; i++) {
     const item = rawPxs[i]
     item.realIdx = i
     result.push(item)
-    const next = llRing[i + 1]
-    if (!next) continue
+    // 最后一个实点后面没有边，不补虚点
+    if (i + 1 >= rawPxs.length) continue
     if (shamInfo && shamInfo.realIdx === i) {
       result.push(new BMapGL.Pixel(shamInfo.x, shamInfo.y))
       continue
     }
-    const cur = llRing[i]
-    result.push(
-      map.pointToPixel(
-        new BMapGL.Point((cur.lng + next.lng) / 2, (cur.lat + next.lat) / 2)
-      )
-    )
+    result.push(midPxs[i])
   }
   return result
 }
@@ -321,31 +320,131 @@ function computeLodVisible(pxs, zoom, pinnedIdx) {
   return allowed
 }
 
+/**
+ * 清空点缓存：路径变化后必须调用，否则会画出旧位置。
+ */
+function invalidatePointCache(polygon) {
+  polygon.__llCache = null
+  polygon.__pxCache = null
+}
+
+/**
+ * 获取（并缓存）转换后的经纬度点。
+ * getPoints() + transferPoint 每帧都会新建一批 BMapGL.Point，是拖动时的 GC 压力来源；
+ * 路径不变时直接复用。
+ */
+function getCachedLLPoints(polygon) {
+  if (!polygon.__llCache) {
+    polygon.__llCache = polygon.__drawPolygon.getPoints().map(transferPoint)
+  }
+  return polygon.__llCache
+}
+
+/** 为每个环计算像素点与「虚点（中点）」像素，一次投影后缓存 */
+function buildPixelCache(llRings, map) {
+  return llRings.map(ring => {
+    // 坐标数值必须拷贝：不同实现的 pointToPixel 可能返回复用对象，
+    // 直接引用会导致所有点指向同一像素
+    const pts = ring.map(point => {
+      const px = map.pointToPixel(point)
+      return { x: px.x, y: px.y }
+    })
+    const mids = []
+    for (let i = 0; i + 1 < ring.length; i++) {
+      const cur = ring[i]
+      const next = ring[i + 1]
+      const px = map.pointToPixel(new BMapGL.Point((cur.lng + next.lng) / 2, (cur.lat + next.lat) / 2))
+      mids.push({ x: px.x, y: px.y })
+    }
+    return { pts, mids }
+  })
+}
+
+/** 缓存整体平移（拖动地图时所有点位移相同） */
+function shiftPixelCache(rings, dx, dy) {
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r]
+    for (let i = 0; i < ring.pts.length; i++) {
+      ring.pts[i].x += dx
+      ring.pts[i].y += dy
+    }
+    for (let i = 0; i < ring.mids.length; i++) {
+      ring.mids[i].x += dx
+      ring.mids[i].y += dy
+    }
+  }
+}
+
+/**
+ * 获取（并缓存）像素坐标（方案 C 的核心）。
+ *
+ * - 缩放层级、画布尺寸都没变、只是地图平移时：所有点的像素位移一致，
+ *   直接对缓存做整体平移，避免逐点 pointToPixel（大围栏拖动时最贵的一步）；
+ * - 层级或尺寸变化：重新投影并重建缓存。
+ *
+ * 平移量用「探测点实测」得到，而不是从地图中心推算：
+ * 取缓存中第一个点为探测点，每帧对它重新投影，与缓存中的像素做差即为整体位移。
+ * 这样不依赖投影公式的线性假设，也不会因多次拖动累积误差。
+ */
+function getCachedPixelRings(polygon, llRings, map) {
+  const cvSize = map.getSize()
+  const zoom = map.getZoom()
+  const cache = polygon.__pxCache
+  const sameView = cache && cache.zoom === zoom && cache.w === cvSize.width && cache.h === cvSize.height
+
+  if (sameView && cache.rings.length && cache.rings[0].pts.length && cache.probeLl) {
+    const probe = map.pointToPixel(new BMapGL.Point(cache.probeLl.lng, cache.probeLl.lat))
+    if (probe) {
+      const dx = probe.x - cache.probeX
+      const dy = probe.y - cache.probeY
+      if (dx !== 0 || dy !== 0) shiftPixelCache(cache.rings, dx, dy)
+      cache.probeX = probe.x
+      cache.probeY = probe.y
+    }
+    return cache.rings
+  }
+
+  const rings = buildPixelCache(llRings, map)
+  // 探测点取其经纬度与缓存像素，后续每帧用它测位移
+  const probeLl = llRings[0] && llRings[0][0] ? { lng: llRings[0][0].lng, lat: llRings[0][0].lat } : null
+  polygon.__pxCache = {
+    zoom,
+    w: cvSize.width,
+    h: cvSize.height,
+    probeLl,
+    probeX: rings[0] && rings[0].pts[0] ? rings[0].pts[0].x : 0,
+    probeY: rings[0] && rings[0].pts[0] ? rings[0].pts[0].y : 0,
+    rings
+  }
+  return rings
+}
+
 function renderCanvas(isSham, shamInfo) {
   const polygon = this
   const map = polygon.map
   const cvSize = map.getSize()
-  // 获取路径点
-  const points = polygon.__drawPolygon.getPoints().map(transferPoint)
+  // 获取路径点（有缓存，路径不变时不重复 new BMapGL.Point）
+  const points = getCachedLLPoints(polygon)
 
   // 转换为像素位置
   const ctx = polygon.__canvas.getContext('2d')
   ctx.clearRect(0, 0, cvSize.width, cvSize.height)
 
-  let outerPolygon = []
-  let innerPolygons = []
+  let llRings = []
   polygon.__pxs = []
 
   if (points.some(item => Array.isArray(item))) {
     // 镂空多边形格式：[[外环], [内环1], [内环2], ...]
-    outerPolygon = points[0]
-    innerPolygons = points.length > 1 ? points.filter((item, index) => index !== 0) : []
+    llRings = points
   } else {
     // 单面多边形
-    outerPolygon = points
+    llRings = [points]
   }
 
-  let outPxs = outerPolygon.map(point => map.pointToPixel(point))
+  // 像素坐标走缓存：平移时只做整体位移，缩放时才重新投影
+  const pxRings = getCachedPixelRings(polygon, llRings, map)
+  let outPxs = pxRings[0].pts
+  const innerPxRings = pxRings.slice(1)
   const { fillColor, fillOpacity, strokeColor, strokeOpacity, strokeWeight } = polygon.__polyOptions
 
   // 画镂空多边形的线
@@ -363,9 +462,9 @@ function renderCanvas(isSham, shamInfo) {
   })
   ctx.closePath()
 
-  innerPolygons.forEach((innerPolygon, index) => {
-    const innerPxs = innerPolygon.map(point => map.pointToPixel(point))
-    if(innerPxs.length) ctx.moveTo(innerPxs[0].x, innerPxs[0].y)
+  innerPxRings.forEach((innerRing, index) => {
+    const innerPxs = innerRing.pts
+    if (innerPxs.length) ctx.moveTo(innerPxs[0].x, innerPxs[0].y)
     innerPxs.forEach((point, i) => {
       // 虚点拖动时，要将虚点插入
       // 内环的索引需要+1，因为__currentLineIdx为0时是外环
@@ -389,17 +488,15 @@ function renderCanvas(isSham, shamInfo) {
   // 画镂空外边形的点：先补齐虚点，再做层级碰撞避让
   outPxs = buildPointRing(
     outPxs,
-    outerPolygon,
-    map,
+    pxRings[0].mids,
     polygon.__currentLineIdx === 0 && typeof isSham === 'boolean' && shamInfo ? shamInfo : null
   )
   polygon.__pxs.push(outPxs)
 
-  innerPolygons.forEach((innerPolygon, index) => {
-    const innerRawPxs = innerPolygon.map(point => map.pointToPixel(point))
+  innerPxRings.forEach((innerRing, index) => {
     const innerShamInfo =
       polygon.__currentLineIdx === index + 1 && typeof isSham === 'boolean' && shamInfo ? shamInfo : null
-    const innerPxs = buildPointRing(innerRawPxs, innerPolygon, map, innerShamInfo)
+    const innerPxs = buildPointRing(innerRing.pts, innerRing.mids, innerShamInfo)
     polygon.__pxs.push(innerPxs)
   })
 
@@ -505,10 +602,26 @@ function customEdit(polygon) {
   const originSetPath = polygon.setPath
   polygon.setPath = function(points) {
     if (this.__drawPolygon) {
+      // 缓存的失效由 __drawPolygon.setPath 的包装负责，这里只同步数据并重绘
       this.__drawPolygon.setPath(points)
       bindRenderCanvas()
     }
     originSetPath.call(this, points)
+  }
+
+  // 统一收口：替身多边形的两个写入口（setPath / setPositionAt）都自动失效缓存，
+  // 无论内部还是外部调用都不会画出旧坐标，不依赖调用方自觉。
+  const originDrawSetPath = drawPolygon.setPath
+  drawPolygon.setPath = function(...args) {
+    const result = originDrawSetPath.apply(this, args)
+    invalidatePointCache(polygon)
+    return result
+  }
+  const originSetPositionAt = drawPolygon.setPositionAt
+  drawPolygon.setPositionAt = function(...args) {
+    const result = originSetPositionAt.apply(this, args)
+    invalidatePointCache(polygon)
+    return result
   }
   // 绑定事件
   map.addEventListener('zooming', bindRenderCanvas)
@@ -564,6 +677,8 @@ function customEdit(polygon) {
     polygon.__canvas = undefined
     polygon.__pxs = undefined
     polygon.__pxLod = undefined
+    polygon.__llCache = undefined
+    polygon.__pxCache = undefined
     polygon.__drawPolygon = undefined
     polygon.__polyOptions = undefined
     polygon.__renderCanvasNow = undefined
