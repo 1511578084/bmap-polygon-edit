@@ -684,6 +684,13 @@ function customEdit(polygon) {
       polygon.setPath = polygon.__originSetPath
       polygon.__originSetPath = undefined
     }
+
+    // 替身多边形 drawPolygon 从不上地图、不会被 removeOverlay 触发 decontrol，
+    // 需显式 dispose 从 BaseClass 实例表 C 摘除，否则永久滞留 C
+    if (drawPolygon && typeof drawPolygon.dispose === 'function') {
+      drawPolygon.dispose()
+    }
+
     polygon.__disableEditing = undefined
     polygon.__canvas = undefined
     polygon.__pxs = undefined
