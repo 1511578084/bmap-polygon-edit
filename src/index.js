@@ -527,6 +527,9 @@ function renderCanvas(isSham, shamInfo) {
 }
 
 function customEdit(polygon) {
+  // 已在编辑中（重复 enableEditing）时直接返回：
+  // 否则会再建一块 canvas、再绑一套监听，旧 canvas 留在容器里且再也不会被移除。
+  if (polygon.__canvas) return
   const map = polygon.map
   // 创建canvas层
   const container = map.getContainer()
@@ -599,14 +602,17 @@ function customEdit(polygon) {
   polygon.__currentLineIdx = 0
   // 供 cMouseMove / cMouseUp 在拖点、插点时同步重绘（不能等合并帧，否则拖拽有滞后）
   polygon.__renderCanvasNow = renderCanvasNow
-  const originSetPath = polygon.setPath
+  // 包装 setPath：只包一层，__disableEditing 时还原。
+  // 不能在每次 enableEditing 时直接以「当前 setPath」为 origin 再包一层且不还原，
+  // 否则反复编辑会叠加闭包链：内存持续增长，且一次 setPath 触发 N 次替身 setPath 与重绘。
+  polygon.__originSetPath = polygon.setPath
   polygon.setPath = function(points) {
     if (this.__drawPolygon) {
       // 缓存的失效由 __drawPolygon.setPath 的包装负责，这里只同步数据并重绘
       this.__drawPolygon.setPath(points)
       bindRenderCanvas()
     }
-    originSetPath.call(this, points)
+    polygon.__originSetPath.call(this, points)
   }
 
   // 统一收口：替身多边形的两个写入口（setPath / setPositionAt）都自动失效缓存，
@@ -673,6 +679,11 @@ function customEdit(polygon) {
       renderRafId = null
     }
     dirty = false
+    // 还原 customEdit 里对 setPath 的包装，避免下次编辑在旧包装上再叠一层
+    if (polygon.__originSetPath) {
+      polygon.setPath = polygon.__originSetPath
+      polygon.__originSetPath = undefined
+    }
     polygon.__disableEditing = undefined
     polygon.__canvas = undefined
     polygon.__pxs = undefined
