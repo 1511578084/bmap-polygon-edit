@@ -37,50 +37,66 @@ function transferPoint(point) {
   }
 }
 
-function cMouseDown(e) {
+/**
+ * 鼠标事件坐标 → 地图容器内坐标。
+ * 不能直接用 e.offsetX：offsetX 是相对「事件目标元素」的，
+ * 当点位上方有百度自己的标注 / 控件时，目标不是本插件的 canvas，offsetX 会整体偏移，
+ * 表现为点在那个位置却点不中控制点（拖动没反应）。
+ */
+function eventXY(map, e) {
+  if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+    const rect = map.getContainer().getBoundingClientRect()
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top }
+  }
+  return { x: e.offsetX, y: e.offsetY }
+}
+
+function cMouseDown(e, onlyReal) {
   const map = this.map
   const pxsArr = this.__pxs
-  const x = e.offsetX
-  const y = e.offsetY
+  const { x, y } = eventXY(map, e)
   // 判断落在哪个路径上
   this.__currentLineIdx = 0
   // 判断落点在哪个点上（隐藏的点不参与命中，避免点到看不见的点）
   this.__currentIdx = null
   const lod = this.__pxLod || []
 
-  /** 在某个环内倒序找命中点，onlyReal 为 true 时只看实点 */
+  /**
+   * 在某个环内找命中点：取「中心离点击位置最近」的可见点。
+   * 不能按下标倒序返回第一个命中：点数密集时虚点（中点）的方块与两端实点几乎重合，
+   * 倒序只会稳定命中其中一侧，另一侧（经常是虚点）就永远拖不动。
+   * onlyReal 为 true 时只看实点（右键删点用，避免删到虚点）。
+   */
   const hitInRing = (pxs, allowed, onlyReal) => {
-    for (let i = pxs.length - 1; i >= 0; i--) {
+    let bestIdx = -1
+    let bestDist = Infinity
+    for (let i = 0; i < pxs.length; i++) {
       if (onlyReal && i % 2 !== 0) continue
       if (allowed.length && allowed[i] === 0) continue
       const point = pxs[i]
-      const xs = point.x - pointSize
-      const xe = point.x + pointSize
-      const ys = point.y - pointSize
-      const ye = point.y + pointSize
-      if (x >= xs && x <= xe && y >= ys && y <= ye) {
-        // 末点是首点的闭合副本，归到 0
-        return i === pxs.length - 1 ? 0 : i
+      const dx = x - point.x
+      const dy = y - point.y
+      if (dx < -pointSize || dx > pointSize || dy < -pointSize || dy > pointSize) continue
+      const dist = dx * dx + dy * dy
+      if (dist < bestDist) {
+        bestDist = dist
+        bestIdx = i
       }
     }
-    return null
+    if (bestIdx < 0) return null
+    // 末点是首点的闭合副本，归到 0
+    return bestIdx === pxs.length - 1 ? 0 : bestIdx
   }
 
-  // 两遍扫描：先找实点再找虚点。
-  // 点位密集时虚点的方块与两端实点几乎重合，若按下标倒序混扫会命中虚点，
-  // 导致右键删点（只处理实点）失效。
-  for (let onlyReal = 1; onlyReal >= 0; onlyReal--) {
-    for (let index = 0; index < pxsArr.length; index++) {
-      const pxs = pxsArr[index]
-      if (!pxs || !pxs.length) continue
-      const idx = hitInRing(pxs, lod[index] || [], onlyReal === 1)
-      if (idx !== null) {
-        this.__currentLineIdx = index
-        this.__currentIdx = idx
-        break
-      }
+  for (let index = 0; index < pxsArr.length; index++) {
+    const pxs = pxsArr[index]
+    if (!pxs || !pxs.length) continue
+    const idx = hitInRing(pxs, lod[index] || [], onlyReal)
+    if (idx !== null) {
+      this.__currentLineIdx = index
+      this.__currentIdx = idx
+      break
     }
-    if (typeof this.__currentIdx === 'number') break
   }
   // 落在节点上就禁止拖动
   if (typeof this.__currentIdx === 'number') {
@@ -101,8 +117,7 @@ function cMouseMove(e) {
     if (!pxs || !pxs.length || this.__currentIdx < 0 || this.__currentIdx >= pxs.length) {
       return
     }
-    const x = e.offsetX
-    const y = e.offsetY
+    const { x, y } = eventXY(map, e)
     const isReal = this.__currentIdx % 2 === 0
     if (isReal) {
       // 是实点，更新该实点的坐标位置
@@ -111,18 +126,20 @@ function cMouseMove(e) {
       // 判断是否是镂空多边形
       const allPoints = this.__drawPolygon.getPoints().map(transferPoint)
       const isHollow = allPoints.some(point => Array.isArray(point))
+      // pxs 是缓存下来的普通 {x, y} 对象（不是 BMapGL.Pixel），不能用 equals 判断闭合
+      const isClosed = pxs.length > 1 && pxs[0].x === pxs[pxs.length - 1].x && pxs[0].y === pxs[pxs.length - 1].y
 
       if (isHollow) {
         // 镂空多边形，需要传入路径索引
         this.__drawPolygon.setPositionAt(realIdx, newPoint, this.__currentLineIdx)
-        if (this.__currentIdx === 0 && pxs[0].equals(pxs[pxs.length - 1])) {
+        if (this.__currentIdx === 0 && isClosed) {
           // 首尾点一致，同时更新尾点
           this.__drawPolygon.setPositionAt(pxs[pxs.length - 1].realIdx, newPoint, this.__currentLineIdx)
         }
       } else {
         // 单面多边形，不传路径索引。如果传路径索引，百度会报错
         this.__drawPolygon.setPositionAt(realIdx, newPoint)
-        if (this.__currentIdx === 0 && pxs[0].equals(pxs[pxs.length - 1])) {
+        if (this.__currentIdx === 0 && isClosed) {
           // 首尾点一致，同时更新尾点
           this.__drawPolygon.setPositionAt(pxs[pxs.length - 1].realIdx, newPoint)
         }
@@ -164,8 +181,7 @@ function cMouseUp(e) {
       points = allPoints
     }
     if (isSham) {
-      const x = e.offsetX
-      const y = e.offsetY
+      const { x, y } = eventXY(map, e)
       const prevPx = pxs[this.__currentIdx - 1]
       if (!prevPx || typeof prevPx.realIdx !== 'number') {
         polygon.__currentIdx = null
@@ -639,7 +655,8 @@ function customEdit(polygon) {
   const bindMouseMove = cMouseMove.bind(polygon)
   const bindMouseUp = cMouseUp.bind(polygon)
   const bindContextMenu = function(e) {
-    bindMouseDown(e)
+    // 右键只命中实点，避免在密集点位里删到看不见的虚点
+    cMouseDown.call(polygon, e, true)
     if (typeof polygon.__currentIdx === 'number') {
       const isReal = polygon.__currentIdx % 2 === 0
       if (isReal) {
@@ -654,7 +671,9 @@ function customEdit(polygon) {
           points = allPoints
         }
         points.splice(realIdx, 1)
-        if (polygon.__currentIdx === 0 && pxs[0].equals(pxs[pxs.length - 1])) {
+        // pxs 是普通 {x, y} 缓存对象，不能用 equals 判断首尾闭合
+        const isClosed = pxs.length > 1 && pxs[0].x === pxs[pxs.length - 1].x && pxs[0].y === pxs[pxs.length - 1].y
+        if (polygon.__currentIdx === 0 && isClosed) {
           // 首尾点一致，同时更新尾点
           points.pop()
           if(points.length > 0) points.push(points[0].clone())
@@ -700,6 +719,7 @@ function customEdit(polygon) {
     polygon.__drawPolygon = undefined
     polygon.__polyOptions = undefined
     polygon.__renderCanvasNow = undefined
+    polygon.__currentIdx = null
     polygon.__currentLineIdx = 0
     container.removeChild(canvas)
     map.removeEventListener('zooming', bindRenderCanvas)
