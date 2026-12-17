@@ -12,6 +12,12 @@ let pointLodFullZoom = 16
 /** 低层级下最少保留的控制点数量，避免缩得太小后完全看不出路径 */
 let pointLodMinVisible = 4
 
+/**
+ * 内环最少保留点数：右键删点后内环剩余点数小于等于该值时，直接把整个内环删掉。
+ * 内环几何上至少要 3 个点才能构成有效环，0 表示按默认值 3 处理。
+ */
+let innerRingMinPoints = 0
+
 function tp({ lat, lng }) {
   // 如果是百度墨卡托米制坐标,需要转一下
   if (lat > 90 && lng > 180) {
@@ -663,20 +669,29 @@ function customEdit(polygon) {
         // 删除该点
         const pxs = polygon.__pxs[polygon.__currentLineIdx]
         const realIdx = pxs[polygon.__currentIdx].realIdx
-        const allPoints = polygon.getPoints().map(transferPoint)
+        let allPoints = polygon.getPoints().map(transferPoint)
+        const isHollow = allPoints.some(point => Array.isArray(point))
         let points = []
-        if (allPoints.some(point => Array.isArray(point))) {
+        if (isHollow) {
           points = allPoints[polygon.__currentLineIdx]
         } else {
           points = allPoints
         }
         points.splice(realIdx, 1)
-        // pxs 是普通 {x, y} 缓存对象，不能用 equals 判断首尾闭合
-        const isClosed = pxs.length > 1 && pxs[0].x === pxs[pxs.length - 1].x && pxs[0].y === pxs[pxs.length - 1].y
-        if (polygon.__currentIdx === 0 && isClosed) {
-          // 首尾点一致，同时更新尾点
-          points.pop()
-          if(points.length > 0) points.push(points[0].clone())
+        // 直接把整个内环删掉；外层只剩外环时还原为单面多边形格式
+        if (isHollow && polygon.__currentLineIdx > 0 && points.length <= innerRingMinPoints) {
+          allPoints.splice(polygon.__currentLineIdx, 1)
+          if (allPoints.length === 1) {
+            allPoints = allPoints[0]
+          }
+        } else {
+          // pxs 是普通 {x, y} 缓存对象，不能用 equals 判断首尾闭合
+          const isClosed = pxs.length > 1 && pxs[0].x === pxs[pxs.length - 1].x && pxs[0].y === pxs[pxs.length - 1].y
+          if (polygon.__currentIdx === 0 && isClosed) {
+            // 首尾点一致，同时更新尾点
+            points.pop()
+            if(points.length > 0) points.push(points[0].clone())
+          }
         }
 
         polygon.setPath(allPoints)
@@ -769,4 +784,5 @@ export const setDefaultOptions = opts => {
   if (typeof opts.pointCollisionGap === 'number') pointCollisionGap = opts.pointCollisionGap
   if (typeof opts.pointLodFullZoom === 'number') pointLodFullZoom = opts.pointLodFullZoom
   if (typeof opts.pointLodMinVisible === 'number') pointLodMinVisible = opts.pointLodMinVisible
+  if (typeof opts.innerRingMinPoints === 'number') innerRingMinPoints = opts.innerRingMinPoints
 }
